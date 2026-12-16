@@ -1,0 +1,4 @@
+{
+  "ggml-org/llama.cpp": ["mediaanalytics"],
+  "jolibrain/deepdetect": ["mediaanalytics"]
+}
