@@ -1,0 +1,104 @@
+name: Upstream Release Notifier
+
+on:
+  schedule:
+    # Runs hourly at minute 17 to avoid top-of-the-hour scheduler delays
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-releases:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check latest stable releases and notify Slack
+        env:
+          SLACK_WEBHOOKS: ${{ secrets.SLACK_WEBHOOKS }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [ -f state.json ] || echo '{}' > state.json
+          UPDATED=0
+
+          while IFS= read -r REPO; do
+            RESPONSE=$(curl -sL -H "Authorization: Bearer $GITHUB_TOKEN" \
+              "https://api.github.com/repos/$REPO/releases/latest")
+
+            TAG=$(echo "$RESPONSE" | jq -r '.tag_name // empty')
+            URL=$(echo "$RESPONSE" | jq -r '.html_url // empty')
+            NAME=$(echo "$RESPONSE" | jq -r '.name // .tag_name // empty')
+            BODY=$(echo "$RESPONSE" | jq -r '(.body // "") | if length > 400 then .[0:400] + "..." else . end')
+
+            if [ -z "$TAG" ]; then
+              echo "Skipping $REPO (no stable release found)"
+              continue
+            fi
+
+            LAST_TAG=$(jq -r --arg repo "$REPO" '.[$repo] // empty' state.json)
+
+            if [ "$TAG" != "$LAST_TAG" ]; then
+              echo "New stable release for $REPO: $TAG"
+              SENT_ANY=0
+
+              while IFS= read -r CHANNEL; do
+                WEBHOOK_URL=$(echo "$SLACK_WEBHOOKS" | jq -r --arg ch "$CHANNEL" '.[$ch] // empty')
+                if [ -z "$WEBHOOK_URL" ]; then
+                  echo "Warning: no webhook configured for alias '$CHANNEL'"
+                  continue
+                fi
+
+                echo "::add-mask::$WEBHOOK_URL"
+
+                PAYLOAD=$(jq -n \
+                  --arg repo "$REPO" \
+                  --arg name "$NAME" \
+                  --arg tag "$TAG" \
+                  --arg url "$URL" \
+                  --arg body "$BODY" \
+                  '{
+                    text: ("New release: " + $repo + " " + $tag),
+                    blocks: [
+                      {
+                        type: "section",
+                        text: {
+                          type: "mrkdwn",
+                          text: ("*<" + $url + "|" + $repo + " — " + $name + ">* (`" + $tag + "`)")
+                        }
+                      },
+                      {
+                        type: "section",
+                        text: {
+                          type: "mrkdwn",
+                          text: (if ($body | length) > 0 then $body else "_No release notes provided._" end)
+                        }
+                      }
+                    ]
+                  }')
+
+                if curl -sfS -X POST -H 'Content-type: application/json' \
+                  --data "$PAYLOAD" "$WEBHOOK_URL" > /dev/null; then
+                  SENT_ANY=1
+                else
+                  echo "Failed to notify '$CHANNEL' for $REPO ($TAG)"
+                fi
+              done < <(jq -r --arg repo "$REPO" '.[$repo][]' repos.json)
+
+              if [ "$SENT_ANY" -eq 1 ]; then
+                jq --arg repo "$REPO" --arg tag "$TAG" '.[$repo] = $tag' state.json > state.tmp \
+                  && mv state.tmp state.json
+                UPDATED=1
+              fi
+            fi
+          done < <(jq -r 'keys[]' repos.json)
+
+          if [ "$UPDATED" -eq 1 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "Update tracked release tags"
+            git push
+          fi
