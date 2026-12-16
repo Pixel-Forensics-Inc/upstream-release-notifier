@@ -11,5 +11,7 @@ Checks upstream repositories for releases and posts to one or more slack channel
   "owner2/repo1": ["channelname1", "channelname2"]
 }
 ```
+
 Private channels must use channel ID instead of name.
+
 4. Optionally update the Github action workflow (`.github/workflows/release-notifier.yml`) to modify schedule or anything else.
