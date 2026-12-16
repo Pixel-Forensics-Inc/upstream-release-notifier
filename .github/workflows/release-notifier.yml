@@ -2,7 +2,6 @@ name: Upstream Release Notifier
 
 on:
   schedule:
-    # Runs hourly at minute 17 to avoid top-of-the-hour scheduler delays
     - cron: '17 * * * *'
   workflow_dispatch:
 
@@ -14,13 +13,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Check latest stable releases and notify Slack
         env:
-          SLACK_WEBHOOKS: ${{ secrets.SLACK_WEBHOOKS }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          [ -n "$SLACK_BOT_TOKEN" ] || { echo "Missing SLACK_BOT_TOKEN secret"; exit 1; }
+          jq empty repos.json || { echo "Invalid repos.json"; exit 1; }
+
           [ -f state.json ] || echo '{}' > state.json
           UPDATED=0
 
@@ -28,10 +30,9 @@ jobs:
             RESPONSE=$(curl -sL -H "Authorization: Bearer $GITHUB_TOKEN" \
               "https://api.github.com/repos/$REPO/releases/latest")
 
-            TAG=$(echo "$RESPONSE" | jq -r '.tag_name // empty')
-            URL=$(echo "$RESPONSE" | jq -r '.html_url // empty')
-            NAME=$(echo "$RESPONSE" | jq -r '.name // .tag_name // empty')
-            BODY=$(echo "$RESPONSE" | jq -r '(.body // "") | if length > 400 then .[0:400] + "..." else . end')
+            TAG=$(printf '%s\n' "$RESPONSE" | jq -r '.tag_name // empty')
+            URL=$(printf '%s\n' "$RESPONSE" | jq -r '.html_url // empty')
+            NAME=$(printf '%s\n' "$RESPONSE" | jq -r '.name // .tag_name // empty')
 
             if [ -z "$TAG" ]; then
               echo "Skipping $REPO (no stable release found)"
@@ -42,25 +43,45 @@ jobs:
 
             if [ "$TAG" != "$LAST_TAG" ]; then
               echo "New stable release for $REPO: $TAG"
+
+              BODY=$(printf '%s\n' "$RESPONSE" | jq -r '.body // ""' | python3 -c '
+          import re, sys
+
+          text = sys.stdin.read().replace("\r\n", "\n")
+          text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).strip()
+
+          # Stay well under Slack 12,000-char markdown block limit
+          limit = 3000
+          if len(text) > limit:
+              out, total = [], 0
+              for line in text.split("\n"):
+                  if total + len(line) + 1 > limit:
+                      break
+                  out.append(line)
+                  total += len(line) + 1
+              text = ("\n".join(out) if out else text[:limit]).rstrip()
+              if text.count("```") % 2 == 1:
+                  text += "\n```"
+              text += "\n\n…"
+
+          print(text)
+          ')
+
               SENT_ANY=0
 
               while IFS= read -r CHANNEL; do
-                WEBHOOK_URL=$(echo "$SLACK_WEBHOOKS" | jq -r --arg ch "$CHANNEL" '.[$ch] // empty')
-                if [ -z "$WEBHOOK_URL" ]; then
-                  echo "Warning: no webhook configured for alias '$CHANNEL'"
-                  continue
-                fi
-
-                echo "::add-mask::$WEBHOOK_URL"
-
                 PAYLOAD=$(jq -n \
+                  --arg channel "$CHANNEL" \
                   --arg repo "$REPO" \
                   --arg name "$NAME" \
                   --arg tag "$TAG" \
                   --arg url "$URL" \
                   --arg body "$BODY" \
                   '{
+                    channel: $channel,
                     text: ("New release: " + $repo + " " + $tag),
+                    unfurl_links: false,
+                    unfurl_media: false,
                     blocks: [
                       {
                         type: "section",
@@ -70,20 +91,22 @@ jobs:
                         }
                       },
                       {
-                        type: "section",
-                        text: {
-                          type: "mrkdwn",
-                          text: (if ($body | length) > 0 then $body else "_No release notes provided._" end)
-                        }
+                        type: "markdown",
+                        text: (if ($body | length) > 0 then $body else "_No release notes provided._" end)
                       }
                     ]
                   }')
 
-                if curl -sfS -X POST -H 'Content-type: application/json' \
-                  --data "$PAYLOAD" "$WEBHOOK_URL" > /dev/null; then
+                SLACK_RES=$(curl -sS -X POST "https://slack.com/api/chat.postMessage" \
+                  -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+                  -H "Content-type: application/json; charset=utf-8" \
+                  --data "$PAYLOAD")
+
+                if printf '%s\n' "$SLACK_RES" | jq -e '.ok == true' > /dev/null 2>&1; then
                   SENT_ANY=1
                 else
-                  echo "Failed to notify '$CHANNEL' for $REPO ($TAG)"
+                  ERR=$(printf '%s\n' "$SLACK_RES" | jq -r '.error // "unknown_error"' 2>/dev/null || echo "non_json_response")
+                  echo "Failed to notify '$CHANNEL' for $REPO ($TAG): $ERR"
                 fi
               done < <(jq -r --arg repo "$REPO" '.[$repo][]' repos.json)
 
