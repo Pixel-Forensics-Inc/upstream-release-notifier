@@ -1,4 +1,5 @@
 {
   "ggml-org/llama.cpp": ["mediaanalytics"],
-  "jolibrain/deepdetect": ["mediaanalytics"]
+  "jolibrain/deepdetect": ["mediaanalytics"],
+  "opencv/opencv": ["mediaanalytics"]
 }
